@@ -688,6 +688,7 @@ def main():
             if live:
                 last_sent[f"_px:{s['code']}"] = live
             continue
+        start = path[0]  # 어디서 출발했는지 (위/아래 판단)
         lo, hi, now_px = min(path), max(path), path[-1]
         for L in s["lines"]:
             key = f"line:{s['code']}:{L:g}"
