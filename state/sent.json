@@ -3,9 +3,10 @@
     "step:SPCX": 1,
     "lvl:GOOGL:20일선": "2026-12-11T00:00+09:00",
     "_checked:KR": "202612101959",
-    "_checked:US": "202612101142",
+    "_checked:US": "202612101202",
     "step:NVDA": -1,
     "step:AMD": -1,
-    "step:SKHY": -1
+    "step:SKHY": -1,
+    "step:GOOGL": -1
   }
 }
