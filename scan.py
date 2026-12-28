@@ -3,17 +3,21 @@
   2) 거래량이 직전 20일 평균의 500% 이상으로 튄
 종목을 찾아 state/found.json 에 날짜와 함께 쌓아요. 시드 페이지의 '발굴' 목록에 나와요.
 상한가(전일 대비 +29.5% 이상 마감) 종목도 kind="up" 으로 같이 쌓아요. 시드의 '상한가' 목록에 나와요.
+직전 발굴 목록에 없던 종목이 새로 나오면 ntfy 로 알려요 (상한가 목록은 알리지 않음).
 """
 import json
+import os
 import re
 import statistics
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import requests
 
+import alert
 from alert import KST, UA, _yh, fetch_candles
 import themes
 
@@ -235,7 +239,117 @@ def extra_info(x):
         pass
 
 
+# ---------- 새로 발굴된 종목 알림 (모양은 관심종목 알림과 같음) ----------
+RETRY_WAIT = 60  # 전송 한도에 걸리면 이만큼(초) 쉬었다가
+RETRY_MAX = 3    # 이 횟수까지 다시 보내 봄
+
+
+def new_finds(items, prev_codes):
+    """직전 발굴 목록에 없던 종목 (종목마다 가장 최근 신호 1개, 상한가 제외)"""
+    out = {}
+    for x in items:
+        if x.get("kind") != "up" and x["code"] not in prev_codes:
+            out.setdefault(x["code"], x)
+    return list(out.values())
+
+
+def fill_price(code, market, name):
+    """알림에 쓰는 지금 가격·전일 대비를 채움. 실시간 시세(장이 닫혔으면 None)를 돌려줌"""
+    if market == "US":
+        q, (_, px, _) = None, alert.us_load(code)
+    else:
+        q = alert.fetch_quote(code)
+        px = q["price"] if q else None
+    krx = alert.KRX.get(code) or [None] * 6
+    px, base = px or krx[0], krx[3]
+    if px and base:
+        alert.NAMES[code] = name
+        alert.PRICE_INFO[code] = (px, (px - base) / base * 100)
+    return q
+
+
+def fill_board():
+    """알림 끝에 붙는 관심종목 [지금 가격] 목록. 못 받은 종목은 빼고 보냄"""
+    rows = [w for w in alert.load_watchlist() if w["alert"]]
+
+    def one(w):
+        try:
+            fill_price(w["code"], w["market"], w["name"])
+        except Exception as e:
+            print(f"[지금 가격 실패] {w['name']}: {e}")
+
+    with ThreadPoolExecutor(8) as ex:
+        list(ex.map(one, rows))
+    alert.ALERT_ON[:] = list(dict.fromkeys(w["code"] for w in rows))
+
+
+def send_find(topic, x, live_day):
+    """발굴 종목 하나를 차트 사진과 함께 보냄. 전송에 실패하면 오류를 넘김.
+    live_day: 장중에 훑었으면 그날 날짜 (그날 신호는 거래량·종가가 아직 확정 전)"""
+    code, name = x["code"], x["name"]
+    q = None
+    try:
+        q = fill_price(code, "KR", name)
+    except Exception as e:
+        print(f"[시세 실패] {name}: {e}")
+    if code not in alert.PRICE_INFO:  # 지금 가격을 못 받으면 신호가 난 날의 종가로
+        alert.NAMES[code] = name
+        alert.PRICE_INFO[code] = (x["close"], x["chg"])
+    gap = (x["close"] - x["ma20"]) / x["ma20"] * 100 if x["ma20"] else 0
+    msg = f"거래량 {x['volx']:.1f}배 · 20일선 {gap:+.1f}% · 신호일 {x['date'][4:6]}/{x['date'][6:]}"
+    if x["date"] == live_day:
+        msg += " (장중, 확정 전)"
+    png = None
+    try:
+        from chart_image import daily_chart_png
+        rows = alert.merge_live(fetch_candles(code), q, datetime.now(KST).strftime("%Y%m%d"))
+        png = daily_chart_png(code, rows[-alert.CHART_DAYS:], f"volume x{x['volx']:.1f}")
+    except Exception as e:
+        print(f"[차트 이미지 실패] {e}")
+    if png:
+        alert.send_ntfy_image(topic, f"발굴: {name}", msg, png, code)
+    else:
+        alert.send_ntfy(topic, f"발굴: {name}", msg, code=code)
+
+
+def notify(finds, live_day=""):
+    """새 종목을 하나씩 알림. 실패해도 프로그램은 멈추지 않고 건수만 남김."""
+    topic = os.environ.get("NTFY_TOPIC", "").strip()
+    if finds and not topic:
+        print("::warning title=발굴 알림 못 보냄::NTFY_TOPIC 이 비어 있어요")
+        return
+    ok = fail = net = retry = 0
+    stop = ""
+    if finds:
+        fill_board()
+    for i, x in enumerate(finds):
+        while True:
+            try:
+                send_find(topic, x, live_day)
+                ok, net = ok + 1, 0
+                print(f"[발굴 알림] {x['name']}")
+                break
+            except Exception as e:
+                print(f"[알림 실패] {x['name']}: {e}")
+                if alert.rate_limited(e) and retry < RETRY_MAX:
+                    retry += 1
+                    time.sleep(RETRY_WAIT)
+                    continue
+                fail += 1
+                net = net + 1 if isinstance(e, (requests.ConnectionError, requests.Timeout)) else 0
+                stop = "ntfy 전송 한도에 걸림" if alert.rate_limited(e) else "ntfy 에 연결이 안 됨" if net >= 2 else ""
+                break
+        if stop:
+            break
+    line = f"[알림 결과] 새 발굴 {len(finds)} · 성공 {ok} · 실패 {fail} · 안 보냄 {len(finds) - ok - fail}" + (f" ({stop})" if stop else "")
+    print(line)
+    if ok < len(finds):
+        print(f"::warning title=발굴 알림 전송 실패::{line}")
+
+
 def main():
+    started = datetime.now(KST)
+    live_day = started.strftime("%Y%m%d") if started.hour * 100 + started.minute < 1530 else ""
     universe = []
     for mkt in ("KOSPI", "KOSDAQ"):
         lst = market_list(mkt)
@@ -253,9 +367,11 @@ def main():
     names = {a[0]: a[1] for a in universe}  # 종목별 가장 최근 종가
 
     old = {}
+    prev_codes = None  # 직전 발굴 목록의 종목들 (목록이 없거나 깨졌으면 None: 전부 새것으로 보여서 알림을 쉼)
     if FOUND.exists():
         try:
-            old = {x["id"]: x for x in json.loads(FOUND.read_text(encoding="utf-8")).get("items", [])}
+            old = {x["id"]: x for x in json.loads(FOUND.read_text(encoding="utf-8"))["items"]}
+            prev_codes = {x["code"] for x in old.values() if x.get("kind") != "up"}
         except Exception:
             old = {}
     for h in found:
@@ -298,6 +414,15 @@ def main():
     print(f"이번에 찾은 신호 {len(found)}개 (상한가 {sum(h.get('kind') == 'up' for h in found)}) · 목록 {len(items)}개")
     for h in found[:30]:
         print(h["date"], h["name"], f"거래량 {h['volx']}배", h["close"])
+
+    # 결과를 저장한 뒤에 알림 (알림이 막혀도 발굴 목록은 남게)
+    if prev_codes is None:
+        print("::warning title=발굴 알림 쉼::직전 발굴 목록을 못 읽어서 이번에는 알림을 보내지 않아요")
+        return
+    try:
+        notify(new_finds(items, prev_codes), live_day)
+    except Exception as e:
+        print(f"::warning title=발굴 알림 실패::{e}")
 
 
 if __name__ == "__main__":
