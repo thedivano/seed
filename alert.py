@@ -382,8 +382,13 @@ def _h(text):
     return "=?UTF-8?B?" + base64.b64encode(text.encode("utf-8")).decode() + "?="
 
 
+def rate_limited(e):
+    """ntfy 가 '너무 많이 보냈다'(429)고 거절한 오류인지"""
+    return getattr(getattr(e, "response", None), "status_code", None) == 429
+
+
 def send_ntfy_image(topic, title, message, png, code, high=False):
-    """차트 이미지를 첨부해서 알림. 실패하면 글자만 보냄."""
+    """차트 이미지를 첨부해서 알림. 실패하면 글자만 보냄 (전송 한도에 걸린 거면 글자도 보내지 않고 오류를 넘김)."""
     title, message, tag = layout(title, message, code)
     try:
         r = requests.put(
@@ -401,6 +406,8 @@ def send_ntfy_image(topic, title, message, png, code, high=False):
         )
         r.raise_for_status()
     except Exception as e:
+        if rate_limited(e):
+            raise
         print(f"[이미지 알림 실패, 글자로 보냄] {e}")
         send_ntfy(topic, title, message, code=code, high=high, _laid=True)
 
@@ -543,6 +550,53 @@ def main():
         # 예약 실행이 몇 분 늦을 수 있어서 5분 여유를 둠
         return now - datetime.fromisoformat(t) >= timedelta(minutes=REPEAT_MIN - 5)
 
+    sent = {"ok": 0, "fail": 0, "skip": 0, "net": 0, "stop": ""}  # net: 연달아 연결이 안 된 횟수, stop: 이번 회차 전송을 멈춘 이유
+
+    def deliver(title, message, code=None, make_png=None, high=False, to=topic):
+        """알림 하나를 보내고 성공했는지 돌려줌. 실패해도 프로그램은 멈추지 않음.
+        전송 한도에 걸리거나 연결이 2번 연달아 안 되면 이번 회차에는 더 보내지 않음."""
+        if sent["stop"]:
+            sent["skip"] += 1
+            return False
+        png = None
+        if make_png:
+            try:
+                png = make_png()
+            except Exception as e:
+                print(f"[차트 이미지 실패] {e}")
+        try:
+            if png:
+                send_ntfy_image(to, title, message, png, code, high=high)
+            else:
+                send_ntfy(to, title, message, code=code, high=high)
+        except Exception as e:
+            sent["fail"] += 1
+            sent["net"] = sent["net"] + 1 if isinstance(e, (requests.ConnectionError, requests.Timeout)) else 0
+            if rate_limited(e):
+                sent["stop"] = "ntfy 전송 한도에 걸림"
+            elif sent["net"] >= 2:
+                sent["stop"] = "ntfy 에 연결이 안 됨"
+            print(f"[알림 실패] {title}: {e}")
+            return False
+        sent["ok"] += 1
+        sent["net"] = 0
+        return True
+
+    def print_result():
+        """실행 기록에 성공·실패 건수를 남김. 못 보낸 게 있으면 GitHub 실행 화면에 노란 경고로도 보임."""
+        line = f"[알림 결과] 성공 {sent['ok']} · 실패 {sent['fail']} · 안 보냄 {sent['skip']}"
+        if sent["stop"]:
+            line += f" ({sent['stop']})"
+        print(line)
+        if sent["fail"] or sent["skip"]:
+            print(f"::warning title=알림 전송 실패::{line}")
+
+    def png_of(code, rows, subtitle, **kw):
+        def make():
+            from chart_image import daily_chart_png
+            return daily_chart_png(code, rows, subtitle, **kw)
+        return make
+
     report, hits = [], []
     chart = {}
     today_ymd = now.strftime("%Y%m%d")
@@ -611,6 +665,10 @@ def main():
     # 주봉·분봉 (차트용 + 알림선 확인용)
     chart_extras(chart)
 
+    # 화면 데이터는 알림보다 먼저 저장 (알림 전송이 막혀도 시드 페이지는 갱신되게)
+    # chart-data 브랜치에 매번 덮어써서 저장소가 커지지 않음
+    save_chart(chart, now)
+
     # ---------- 전일 대비 3% 단위 변동 ----------
     for s in load_watchlist():
         item = chart.get(s["code"])
@@ -624,17 +682,11 @@ def main():
         key = f"step:{s['code']}"
         done = last_sent.get(key, 0)
         if step != 0 and abs(step) > abs(done) or (step != 0 and (step > 0) != (done > 0)):
-            last_sent[key] = step
             title = f"{'급등' if step > 0 else '급락'} {step * STEP_PCT:+.0f}%: {s['name']}"
             msg = f"전일 {money(s['code'], prev_close)} → 지금 {money(s['code'], px)} ({chg:+.2f}%)"
-            try:
-                from chart_image import daily_chart_png
-                png = daily_chart_png(s["code"], item["day"], f"{chg:+.1f}%", hlines=s["lines"])
-                send_ntfy_image(topic, title, msg, png, s["code"], high=True)
-            except Exception as e:
-                print(f"[차트 이미지 실패] {e}")
-                send_ntfy(topic, title, msg, code=s["code"], high=True)
-            print(f"[변동] {title}")
+            if deliver(title, msg, s["code"], png_of(s["code"], item["day"], f"{chg:+.1f}%", hlines=s["lines"]), high=True):
+                last_sent[key] = step
+                print(f"[변동] {title}")
 
     # ---------- 볼린저 상단·하단, 20일선에 2% 안으로 다가왔는지 ----------
     for s in load_watchlist():
@@ -653,20 +705,16 @@ def main():
             key = f"lvl:{s['code']}:{lname}"
             if abs(gap) <= LEVEL_PCT and due(key):
                 near.append((lname, lv, gap))
-                last_sent[key] = now.isoformat(timespec="minutes")
         if not near:
             continue
         title = f"근접: {s['name']} " + "·".join(n for n, _, _ in near)
         msg = " / ".join(f"{n} {money(s['code'], lv)}까지 {'위로' if g >= 0 else '아래로'} {abs(g):.1f}%" for n, lv, g in near) + f" · 지금 {money(s['code'], px)}"
-        try:
-            from chart_image import daily_chart_png
-            en = {"밴드 상단": "BB upper", "20일선": "MA20", "밴드 하단": "BB lower"}
-            png = daily_chart_png(s["code"], item["day"], "near " + " / ".join(en[n] for n, _, _ in near), hlines=s["lines"])
-            send_ntfy_image(topic, title, msg, png, s["code"])
-        except Exception as e:
-            print(f"[차트 이미지 실패] {e}")
-            send_ntfy(topic, title, msg, code=s["code"])
-        print(f"[근접] {title}")
+        en = {"밴드 상단": "BB upper", "20일선": "MA20", "밴드 하단": "BB lower"}
+        subtitle = "near " + " / ".join(en[n] for n, _, _ in near)
+        if deliver(title, msg, s["code"], png_of(s["code"], item["day"], subtitle, hlines=s["lines"])):
+            for lname, _, _ in near:
+                last_sent[f"lvl:{s['code']}:{lname}"] = now.isoformat(timespec="minutes")
+            print(f"[근접] {title}")
 
     # ---------- 내가 그린 알림선에 닿았는지 확인 ----------
     for s in load_watchlist():
@@ -692,22 +740,21 @@ def main():
         lo, hi, now_px = min(path), max(path), path[-1]
         for L in s["lines"]:
             key = f"line:{s['code']}:{L:g}"
-            if not due(key) or not (lo <= L <= hi):
+            miss = f"_miss:{key}"  # 지난번에 닿았는데 전송에 실패한 선 ("up" = 아래에서 올라옴): 다시 보냄
+            touched = lo <= L <= hi
+            if not due(key) or not (touched or miss in last_sent):
                 continue
-            from_below = start < L
+            from_below = start < L if touched else last_sent[miss] == "up"
             how = "아래에서 올라와" if from_below else "위에서 내려와"
             kind = "저항선" if from_below else "지지선"
             title = f"알림선 도달: {s['name']} {money(s['code'], L)}"
             msg = f"{how} {kind} {money(s['code'], L)}에 닿았어요 · 지금 {money(s['code'], now_px)}"
-            try:
-                from chart_image import daily_chart_png
-                png = daily_chart_png(s["code"], item["day"], f"line {L:,.0f}", hlines=s["lines"])
-                send_ntfy_image(topic, title, msg, png, s["code"], high=True)
-            except Exception as e:
-                print(f"[차트 이미지 실패] {e}")
-                send_ntfy(topic, title, msg, code=s["code"], high=True)
-            last_sent[key] = now.isoformat(timespec="minutes")
-            print(f"[알림선] {title}")
+            if deliver(title, msg, s["code"], png_of(s["code"], item["day"], f"line {L:,.0f}", hlines=s["lines"]), high=True):
+                last_sent[key] = now.isoformat(timespec="minutes")
+                last_sent.pop(miss, None)
+                print(f"[알림선] {title}")
+            else:
+                last_sent[miss] = "up" if from_below else "down"
         last_sent[f"_px:{s['code']}"] = now_px
     if not chart_only:
         for mk in ("KR", "US"):
@@ -718,24 +765,14 @@ def main():
     for s, line, rows, r in hits:
         again = s["code"] in last_sent
         title = f"{'계속 ' if again else ''}매수 조건: {s['name']}"
-        try:
-            from chart_image import daily_chart_png
-            png = daily_chart_png(s["code"], rows, f"RSI {r:.1f}")
-            send_ntfy_image(topic, title, line, png, s["code"], high=not again)
-        except Exception as e:
-            print(f"[차트 이미지 실패] {e}")
-            send_ntfy(topic, title, line, code=s["code"], high=not again)
-        last_sent[s["code"]] = now.isoformat(timespec="minutes")
-        print(f"[알림] {title}")
+        if deliver(title, line, s["code"], png_of(s["code"], rows, f"RSI {r:.1f}"), high=not again):
+            last_sent[s["code"]] = now.isoformat(timespec="minutes")
+            print(f"[알림] {title}")
 
-    # 차트 데이터는 매번 저장 (chart-data 브랜치에 덮어써서 저장소가 커지지 않음)
-    save_chart(chart, now)
     if image_test and chart:
-        from chart_image import daily_chart_png
         code, item = next(iter(chart.items()))
-        send_ntfy_image(image_test, f"이미지 점검: {item['name']}", "차트 첨부 확인용",
-                        daily_chart_png(code, item["day"], "test"), code)
-        print("[점검] 이미지 알림 보냄")
+        if deliver(f"이미지 점검: {item['name']}", "차트 첨부 확인용", code, png_of(code, item["day"], "test"), to=image_test):
+            print("[점검] 이미지 알림 보냄")
         try:
             time.sleep(2)
             poll = requests.get(f"https://ntfy.sh/{image_test}/json?poll=1", timeout=15).text
@@ -744,12 +781,14 @@ def main():
             (ROOT / "data" / "probe.json").write_text(f"poll 실패: {e}", encoding="utf-8")
     if chart_only:
         print("[차트] 차트 데이터만 갱신")
+        print_result()
         return
 
     if test:
-        send_ntfy(topic, "시드 알림 테스트", "\n".join(report) or "관심종목이 비어 있어요")
-        print("[테스트] 현재 상태 알림 보냄")
+        if deliver("시드 알림 테스트", "\n".join(report) or "관심종목이 비어 있어요"):
+            print("[테스트] 현재 상태 알림 보냄")
 
+    print_result()
     save_state(state)
 
 
