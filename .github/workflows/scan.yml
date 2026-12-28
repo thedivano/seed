@@ -28,6 +28,8 @@ jobs:
       - run: pip install -r requirements.txt
 
       - name: 코스피·코스닥 전체 훑기
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}  # 새로 발굴된 종목 알림용
         run: python scan.py
 
       - name: 발굴 기록 저장
