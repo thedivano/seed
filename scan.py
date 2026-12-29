@@ -3,7 +3,8 @@
   2) 거래량이 직전 20일 평균의 500% 이상으로 튄
 종목을 찾아 state/found.json 에 날짜와 함께 쌓아요. 시드 페이지의 '발굴' 목록에 나와요.
 상한가(전일 대비 +29.5% 이상 마감) 종목도 kind="up" 으로 같이 쌓아요. 시드의 '상한가' 목록에 나와요.
-직전 발굴 목록에 없던 종목이 새로 나오면 ntfy 로 알려요 (상한가 목록은 알리지 않음).
+새로 발굴되면 ntfy 로 알려요. 전에 나왔던 종목도 다시 발굴되면 알리고, 바로 전 거래일에도 발굴된 종목은
+쉬어요 (상한가 목록은 알리지 않음).
 """
 import json
 import os
@@ -244,11 +245,13 @@ RETRY_WAIT = 60  # 전송 한도에 걸리면 이만큼(초) 쉬었다가
 RETRY_MAX = 3    # 이 횟수까지 다시 보내 봄
 
 
-def new_finds(items, prev_codes):
-    """직전 발굴 목록에 없던 종목 (종목마다 가장 최근 신호 1개, 상한가 제외)"""
+def new_finds(items, prev_ids):
+    """직전 목록에 없던 새 신호 (id = 종목_날짜). 전에 나왔던 종목도 새 날짜로 다시 나오면 포함.
+    바로 전 거래일에도 발굴된 종목은 뺌. 종목마다 가장 최근 신호 1개, 상한가 제외"""
+    ids = prev_ids | {x["id"] for x in items if x.get("kind") != "up"}
     out = {}
     for x in items:
-        if x.get("kind") != "up" and x["code"] not in prev_codes:
+        if x.get("kind") != "up" and x["id"] not in prev_ids and f"{x['code']}_{x.get('prev')}" not in ids:
             out.setdefault(x["code"], x)
     return list(out.values())
 
@@ -367,11 +370,11 @@ def main():
     names = {a[0]: a[1] for a in universe}  # 종목별 가장 최근 종가
 
     old = {}
-    prev_codes = None  # 직전 발굴 목록의 종목들 (목록이 없거나 깨졌으면 None: 전부 새것으로 보여서 알림을 쉼)
+    prev_ids = None  # 직전 발굴 목록의 신호들 (목록이 없거나 깨졌으면 None: 전부 새것으로 보여서 알림을 쉼)
     if FOUND.exists():
         try:
             old = {x["id"]: x for x in json.loads(FOUND.read_text(encoding="utf-8"))["items"]}
-            prev_codes = {x["code"] for x in old.values() if x.get("kind") != "up"}
+            prev_ids = {x["id"] for x in old.values() if x.get("kind") != "up"}
         except Exception:
             old = {}
     for h in found:
@@ -416,11 +419,11 @@ def main():
         print(h["date"], h["name"], f"거래량 {h['volx']}배", h["close"])
 
     # 결과를 저장한 뒤에 알림 (알림이 막혀도 발굴 목록은 남게)
-    if prev_codes is None:
+    if prev_ids is None:
         print("::warning title=발굴 알림 쉼::직전 발굴 목록을 못 읽어서 이번에는 알림을 보내지 않아요")
         return
     try:
-        notify(new_finds(items, prev_codes), live_day)
+        notify(new_finds(items, prev_ids), live_day)
     except Exception as e:
         print(f"::warning title=발굴 알림 실패::{e}")
 
