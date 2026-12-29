@@ -3,7 +3,7 @@
   2) 거래량이 직전 20일 평균의 500% 이상으로 튄
 종목을 찾아 state/found.json 에 날짜와 함께 쌓아요. 시드 페이지의 '발굴' 목록에 나와요.
 상한가(전일 대비 +29.5% 이상 마감) 종목도 kind="up" 으로 같이 쌓아요. 시드의 '상한가' 목록에 나와요.
-새로 발굴되면 ntfy 로 알려요. 전에 나왔던 종목도 다시 발굴되면 알리고, 최근 2거래일 안에 발굴된 종목은
+새로 발굴되면 ntfy 로 알려요. 전에 나왔던 종목도 다시 발굴되면 알리고, 바로 전 거래일에도 발굴된 종목은
 쉬어요 (상한가 목록은 알리지 않음).
 """
 import json
@@ -84,7 +84,7 @@ def check(code, name, mkt, shares=0):
             continue
         prev = c[i - 1][4]
         hits.append({
-            "id": f"{code}_{date}", "prev": c[i - 1][0], "prev2": c[i - 2][0], "code": code, "name": name, "market": mkt, "date": date,
+            "id": f"{code}_{date}", "prev": c[i - 1][0], "code": code, "name": name, "market": mkt, "date": date,
             "close": int(close), "chg": round((close - prev) / prev * 100, 2) if prev else 0,
             "volx": round(vol / avg, 2), "value": round(close * vol / 1e8), "vol": int(vol),
             "mcap": round(close * shares / 1e8),
@@ -247,13 +247,11 @@ RETRY_MAX = 3    # 이 횟수까지 다시 보내 봄
 
 def new_finds(items, prev_ids):
     """직전 목록에 없던 새 신호 (id = 종목_날짜). 전에 나왔던 종목도 새 날짜로 다시 나오면 포함.
-    최근 2거래일(prev, prev2) 안에 발굴된 종목은 뺌. 종목마다 가장 최근 신호 1개, 상한가 제외"""
+    바로 전 거래일에도 발굴된 종목은 뺌. 종목마다 가장 최근 신호 1개, 상한가 제외"""
     ids = prev_ids | {x["id"] for x in items if x.get("kind") != "up"}
     out = {}
     for x in items:
-        if x.get("kind") == "up" or x["id"] in prev_ids:
-            continue
-        if not any(f"{x['code']}_{x.get(k)}" in ids for k in ("prev", "prev2")):
+        if x.get("kind") != "up" and x["id"] not in prev_ids and f"{x['code']}_{x.get('prev')}" not in ids:
             out.setdefault(x["code"], x)
     return list(out.values())
 
